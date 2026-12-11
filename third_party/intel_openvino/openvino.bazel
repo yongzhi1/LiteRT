@@ -75,6 +75,34 @@ cc_library(
     }),
 )
 
+# OpenVINO through its C API only: C headers and libopenvino_c.so. A library
+# that depends on this and not on :openvino exchanges no C++ objects with
+# OpenVINO.
+cc_library(
+    name = "openvino_c",
+    srcs = select({
+        "@litert//litert:android": [
+            "openvino_android/runtime/lib/intel64/libopenvino_c.so",
+        ],
+        "//conditions:default": [
+            "openvino/runtime/lib/intel64/libopenvino_c.so",
+        ],
+    }),
+    hdrs = select({
+        "@litert//litert:android": glob([
+            "openvino_android/runtime/include/openvino/c/**/*.h",
+        ]),
+        "//conditions:default": glob([
+            "openvino/runtime/include/openvino/c/**/*.h",
+        ]),
+    }),
+    strip_include_prefix = select({
+        "@litert//litert:android": "openvino_android/runtime/include",
+        "//conditions:default": "openvino/runtime/include",
+    }),
+    visibility = ["//visibility:public"],
+)
+
 exports_files(glob(["**/*.so"]))
 
 exports_files(glob(["**/*.dll"]))

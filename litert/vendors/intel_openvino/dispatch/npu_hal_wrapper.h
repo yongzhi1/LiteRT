@@ -29,9 +29,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 #include "litert/c/internal/litert_logging.h"
-#include "openvino/runtime/properties.hpp"
 
 // Declarations of the entry points exported by libnpu_hal_hook.so. They are
 // resolved at runtime with dlsym; the declarations exist only so that decltype
@@ -157,11 +157,11 @@ inline const NpuHalHooks& GetNpuHalHooks() {
   return hooks;
 }
 
-// This process's OpenVINO model-priority hint for a given job priority and the
+// This process's OpenVINO MODEL_PRIORITY value for a given job priority and the
 // app the work is attributed to (original_uid). Returns nullopt with a
 // pre-resolver hook; in that case the caller leaves the model priority at
 // OpenVINO's default.
-inline std::optional<ov::hint::Priority> ResolveOvModelPriority(
+inline std::optional<std::string_view> ResolveOvModelPriority(
     int32_t job_priority, int32_t original_uid) {
   const NpuHalHooks& hooks = GetNpuHalHooks();
   if (hooks.resolve_ov_model_priority == nullptr) {
@@ -169,13 +169,13 @@ inline std::optional<ov::hint::Priority> ResolveOvModelPriority(
   }
   switch (hooks.resolve_ov_model_priority(job_priority, original_uid)) {
     case NPU_HAL_MODEL_PRIORITY_HIGH:
-      return ov::hint::Priority::HIGH;
+      return "HIGH";
     case NPU_HAL_MODEL_PRIORITY_LOW:
-      return ov::hint::Priority::LOW;
+      return "LOW";
     case NPU_HAL_MODEL_PRIORITY_MEDIUM:
     default:
       // An unknown value from a newer hook must not demote the model.
-      return ov::hint::Priority::MEDIUM;
+      return "MEDIUM";
   }
 }
 

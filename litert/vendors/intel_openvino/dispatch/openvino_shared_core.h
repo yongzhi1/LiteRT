@@ -17,14 +17,13 @@
 
 #include <memory>
 #include <mutex>  // NOLINT
-#include <optional>
 #include <string>
 #include <vector>
 
-#include "openvino/runtime/core.hpp"
-#include "openvino/runtime/remote_context.hpp"
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "litert/cc/litert_expected.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 class OpenVINOSharedCore {
  public:
@@ -35,8 +34,8 @@ class OpenVINOSharedCore {
 
   static OpenVINOSharedCore* GetInstance();
 
-  // Return the core shared_pointer.
-  std::shared_ptr<ov::Core> getCore() const { return core_; }
+  // The shared core, or null if OpenVINO failed to create one.
+  litert::openvino::OvCorePtr getCore() const { return core_; }
 
   void SetDevice(const std::string device) {
     absl::MutexLock lock(&state_mutex_);
@@ -48,30 +47,37 @@ class OpenVINOSharedCore {
     return device_;
   }
 
-  ov::RemoteContext GetRemoteContext() {
+  litert::Expected<litert::openvino::OvRemoteContextPtr> GetRemoteContext() {
     absl::MutexLock lock(&state_mutex_);
-    if (!remote_context_.has_value()) {
-      remote_context_ = core_->get_default_context(device_);
+    if (!remote_context_) {
+      ov_remote_context_t* context = nullptr;
+      const ov_status_e status =
+          ov_core_get_default_context(core_.get(), device_.c_str(), &context);
+      if (status != OK) {
+        return litert::openvino::OvError(status,
+                                         "Failed to get the remote context");
+      }
+      remote_context_ = litert::openvino::AdoptOvRemoteContext(context);
     }
-    return *remote_context_;
+    return remote_context_;
   }
 
-  // Returns the list of OpenVINO devices reported by `core_->
-  // get_available_devices()`.  Queried lazily on first call and cached for
+  // Returns the list of OpenVINO devices the core reports.  Queried lazily
+  // on first call and cached for
   // the lifetime of the process (the set of installed devices does not
   // change at runtime).  Thread-safe.  Returns an empty vector if the
-  // underlying query throws.
+  // underlying query fails.
   const std::vector<std::string>& GetAvailableDevices();
 
  private:
   OpenVINOSharedCore();
   ~OpenVINOSharedCore() = default;
 
-  std::shared_ptr<ov::Core> core_;
+  litert::openvino::OvCorePtr core_;
   // Guards device_ and remote_context_.
   absl::Mutex state_mutex_;
   std::string device_ ABSL_GUARDED_BY(state_mutex_) = "NPU";  // Default device
-  std::optional<ov::RemoteContext> remote_context_
+  litert::openvino::OvRemoteContextPtr remote_context_
       ABSL_GUARDED_BY(state_mutex_);
   std::once_flag available_devices_once_;
   std::vector<std::string> available_devices_;

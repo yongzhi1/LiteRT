@@ -72,6 +72,7 @@ litert_dynamic_lib(
         "npu_kv_cache_policy.h",
         "openvino_shared_core.h",
         "openvino_tensor_buffer.h",
+        "ov_c.h",
         "weight_bank_runtime.h",
     ],
     copts = [
@@ -130,16 +131,13 @@ litert_dynamic_lib(
         "//litert/cc/options:litert_intel_openvino_options",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/intel_openvino:bytecode_header",
-        "//litert/vendors/intel_openvino:hfa_history",
-        "//litert/vendors/intel_openvino:openvino_version_info",
-        "//litert/vendors/intel_openvino:ov_utils",
         "//litert/vendors/intel_openvino/compiler:global_graph",
         "//tflite/converter:allocation",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
-        "@intel_openvino//:openvino",
+        "@intel_openvino//:openvino_c",
     ],
 )
 
@@ -205,16 +203,13 @@ litert_bin(
         "//litert/cc/options:litert_intel_openvino_options",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/intel_openvino:bytecode_header",
-        "//litert/vendors/intel_openvino:hfa_history",
-        "//litert/vendors/intel_openvino:openvino_version_info",
-        "//litert/vendors/intel_openvino:ov_utils",
         "//litert/vendors/intel_openvino/compiler:global_graph",
         "//tflite/converter:allocation",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
-        "@intel_openvino//:openvino",
+        "@intel_openvino//:openvino_c",
     ],
 )
 
@@ -234,6 +229,7 @@ litert_lib(
         "npu_kv_cache_policy.h",
         "openvino_shared_core.h",
         "openvino_tensor_buffer.h",
+        "ov_c.h",
         "weight_bank_runtime.h",
     ],
     copts = _EXCEPTIONS_COPTS,
@@ -253,13 +249,11 @@ litert_lib(
         "//litert/cc/options:litert_intel_openvino_options",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/intel_openvino:bytecode_header",
-        "//litert/vendors/intel_openvino:hfa_history",
-        "//litert/vendors/intel_openvino:ov_utils",
         "//litert/vendors/intel_openvino/compiler:global_graph",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/synchronization",
-        "@intel_openvino//:openvino",
+        "@intel_openvino//:openvino_c",
     ],
 )
 
@@ -331,7 +325,32 @@ cc_test(
         "//litert/cc:litert_layout",
         "//litert/vendors/c:litert_dispatch_c_api",
         "@com_google_googletest//:gtest_main",
-        "@intel_openvino//:openvino",
+        "@intel_openvino//:openvino_c",
+    ],
+)
+
+# Needs an OpenVINO device and a blob named by LITERT_OV_SMOKE_BLOB; see the
+# test source.
+cc_test(
+    name = "openvino_dispatch_smoke_test",
+    srcs = ["openvino_dispatch_smoke_test.cc"],
+    copts = ["-fexceptions"],
+    features = ["-use_header_modules"],  # Incompatible with -fexceptions.
+    tags = [
+        "manual",
+        "no_oss",
+        "notap",
+    ],
+    deps = [
+        ":dispatch_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_layout",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/cc:litert_layout",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

@@ -13,15 +13,15 @@
 // limitations under the License.
 
 // Host-only tests for wrapping existing memory as OpenVINO tensor buffers.
-// They don't need an Intel NPU: wrapping builds an ov::Tensor over existing
+// They don't need an Intel NPU: wrapping builds an OpenVINO tensor over existing
 // memory and never touches the OpenVINO device.
 
 #include "litert/vendors/intel_openvino/dispatch/openvino_tensor_buffer.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
-#include "openvino/core/shape.hpp"
 #include <gtest/gtest.h>
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_runtime_context.h"
@@ -33,8 +33,21 @@
 #include "litert/cc/litert_layout.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/intel_openvino/dispatch/device_context.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 namespace {
+
+using ::litert::openvino::OvTensorByteSize;
+using ::litert::openvino::OvTensorData;
+using ::litert::openvino::OvTensorPtr;
+
+std::vector<int64_t> ShapeOf(const OvTensorPtr& tensor) {
+  ov_shape_t shape = {0, nullptr};
+  if (ov_tensor_get_shape(tensor.get(), &shape) != OK) return {};
+  std::vector<int64_t> dims(shape.dims, shape.dims + shape.rank);
+  ov_shape_free(&shape);
+  return dims;
+}
 
 constexpr int32_t kDimensions[] = {2, 4};
 constexpr LiteRtRankedTensorType kTensorType = {
@@ -52,8 +65,8 @@ TEST(OpenVinoTensorBufferTest, WrapUsesTheMemoryInPlace) {
 
   auto ov_tensor = buffer.GetOVTensor();
   ASSERT_TRUE(ov_tensor);
-  EXPECT_EQ(ov_tensor->get_shape(), ov::Shape({2, 4}));
-  EXPECT_EQ(ov_tensor->get_byte_size(), sizeof(data));
+  EXPECT_EQ(ShapeOf(*ov_tensor), std::vector<int64_t>({2, 4}));
+  EXPECT_EQ(OvTensorByteSize(*ov_tensor), sizeof(data));
 }
 
 TEST(OpenVinoTensorBufferTest, WrapAcceptsLargerMemory) {
@@ -64,7 +77,7 @@ TEST(OpenVinoTensorBufferTest, WrapAcceptsLargerMemory) {
   ASSERT_TRUE(buffer.Wrap(kTensorType, data, sizeof(data)));
   auto ov_tensor = buffer.GetOVTensor();
   ASSERT_TRUE(ov_tensor);
-  EXPECT_EQ(ov_tensor->get_byte_size(), 8 * sizeof(float));
+  EXPECT_EQ(OvTensorByteSize(*ov_tensor), 8 * sizeof(float));
 }
 
 TEST(OpenVinoTensorBufferTest, WrapRejectsNullMemory) {
@@ -107,7 +120,7 @@ TEST(OpenVinoTensorBufferTest, WrapRejectsNegativeDimension) {
 }
 
 TEST(OpenVinoTensorBufferTest, WrapRejectsUnsupportedElementType) {
-  // Maps to ov::element::dynamic, which ov::Tensor would throw on.
+  // Maps to DYNAMIC, which OpenVINO cannot build a tensor of.
   LiteRtRankedTensorType tensor_type = kTensorType;
   tensor_type.element_type = kLiteRtElementTypeNone;
   float data[8] = {};
@@ -160,7 +173,7 @@ TEST(OpenVinoTensorBufferTest, ImportHandlerCreatesSmallerViewOfSource) {
       static_cast<OpenVinoTensorBuffer*>(hw_memory_info->memory_handle);
   auto view_tensor = view->GetOVTensor();
   ASSERT_TRUE(view_tensor);
-  EXPECT_EQ(view_tensor->get_shape(), ov::Shape({2, 4}));
+  EXPECT_EQ(ShapeOf(*view_tensor), std::vector<int64_t>({2, 4}));
 
   void* host_memory = nullptr;
   ASSERT_EQ(handlers->lock_func(hw_memory_info, kLiteRtTensorBufferLockModeRead,
@@ -274,9 +287,9 @@ TEST(OpenVinoDeviceContextHostMemoryTest,
 
   auto ov_tensor = (*device_ctx)->getOVTensor(*handle);
   ASSERT_TRUE(ov_tensor);
-  EXPECT_EQ(ov_tensor->data(), data + 4);
-  EXPECT_EQ(ov_tensor->get_shape(), ov::Shape({2, 4}));
-  EXPECT_EQ(ov_tensor->get_byte_size(), 8 * sizeof(float));
+  EXPECT_EQ(OvTensorData(*ov_tensor), data + 4);
+  EXPECT_EQ(ShapeOf(*ov_tensor), std::vector<int64_t>({2, 4}));
+  EXPECT_EQ(OvTensorByteSize(*ov_tensor), 8 * sizeof(float));
 
   EXPECT_TRUE((*device_ctx)->UnregisterTensorBuffer(*handle));
 }

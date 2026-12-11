@@ -20,16 +20,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>  // NOLINT
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "openvino/core/any.hpp"
-#include "openvino/runtime/infer_request.hpp"
-#include "openvino/runtime/properties.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/internal/litert_scheduling_info.h"
@@ -39,7 +37,7 @@
 #include "litert/cc/options/litert_intel_openvino_options.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/intel_openvino/dispatch/device_context.h"
-#include "litert/vendors/intel_openvino/hfa_history.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 class LiteRtDispatchDeviceContextT;
 
@@ -99,8 +97,8 @@ class LiteRtDispatchInvocationContextT {
   // tier's remaining nodes while its first node is already running.
   void StartBackgroundImport();
 
-  // Drops the imported model: the infer request holds the only reference to
-  // this node's ov::CompiledModel, so releasing it frees the imported blob and
+  // Drops the imported model: this node's compiled model and its infer
+  // request are freed, which frees the imported blob and
   // its device-side state. The recorded buffer attachments are deliberately
   // KEPT -- the next EnsureImported() replays them onto the new infer request,
   // which is what makes a release transparent to the caller.
@@ -138,7 +136,8 @@ class LiteRtDispatchInvocationContextT {
                                    const LiteRtMemBuffer& exec_bytecode_buffer,
                                    std::string function_name, int64_t kv_tier,
                                    int num_inputs, int num_outputs,
-                                   ov::AnyMap runtime_properties)
+                                   std::map<std::string, std::string>
+                                       runtime_properties)
       : device_context_(device_context),
         kv_tier_(kv_tier),
         exec_bytecode_buffer_(exec_bytecode_buffer),
@@ -165,14 +164,15 @@ class LiteRtDispatchInvocationContextT {
   LiteRtDispatchDeviceContextT& device_context_;
   // See KvTier(); fixed at Create().
   const int64_t kv_tier_;
-  ov::InferRequest infer_request_;
+  // The C API cannot get the compiled model back from its request, so it is
+  // kept here, for the model priority, and released with the request.
+  litert::openvino::OvCompiledModelPtr compiled_model_;
+  litert::openvino::OvInferRequestPtr infer_request_;
   // Views into the shared usm-host weight buffer bound to weight-Parameter
-  // inputs; held for the infer request's lifetime (set_input_tensor does not
-  // take ownership).
-  std::vector<ov::Tensor> bound_weights_;
-  // Set on a prefill graph whose attention enable_hfa decomposed: writes
-  // NPUW's HFA history before every inference. Belongs to infer_request_.
-  std::optional<litert::openvino::HfaHistoryReporter> hfa_history_;
+  // inputs; held for the infer request's lifetime.
+  std::vector<litert::openvino::OvTensorPtr> bound_weights_;
+  // NPUW's HFA history is not reported: the OpenVINO C API has no
+  // variable-state calls (InferRequest::query_state, VariableState::set_state).
 
   // The import inputs, kept verbatim so EnsureImported() can do the whole job
   // later. Nothing derived from them is cached: the container parse and device
@@ -189,7 +189,8 @@ class LiteRtDispatchInvocationContextT {
   // for the session; do not relax that.
   LiteRtMemBuffer exec_bytecode_buffer_;
   std::string function_name_;
-  ov::AnyMap runtime_properties_;
+  // OpenVINO property name -> value, both as the strings the C API takes.
+  std::map<std::string, std::string> runtime_properties_;
   // Written under import_mutex_; also read without it, as a cheap hint.
   std::atomic<bool> imported_{false};
   size_t imported_bytes_ ABSL_GUARDED_BY(import_mutex_) = 0;
@@ -222,7 +223,7 @@ class LiteRtDispatchInvocationContextT {
   // request it is only used by Invoke(), one call at a time per context, and
   // cleared on release under the exclusive use_mutex_. Declared on every
   // platform because ReleaseImportedLocked() clears it on every platform.
-  std::optional<ov::hint::Priority> requested_model_priority_;
+  std::optional<std::string_view> requested_model_priority_;
 };
 
 #endif  // ODML_LITERT_LITERT_VENDORS_OPENVINO_DISPATCH_LITERT_DISPATCH_INVOCATION_CONTEXT_H_

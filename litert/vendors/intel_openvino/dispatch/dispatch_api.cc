@@ -14,14 +14,12 @@
 // limitations under the License.
 
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>  // NOLINT
 
-#include "openvino/core/except.hpp"
-#include "openvino/runtime/core.hpp"  // NOLINT
-#include "openvino/runtime/tensor.hpp"
 #include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_runtime_context.h"
@@ -42,7 +40,7 @@
 #include "litert/vendors/intel_openvino/dispatch/invocation_context.h"
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "litert/vendors/intel_openvino/dispatch/openvino_tensor_buffer.h"
-#include "litert/vendors/intel_openvino/openvino_version_info.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 namespace litert {
 namespace openvino {
@@ -97,7 +95,7 @@ LiteRtStatus CreateOpenVinoTensorBuffer(
 // tensor buffer, i.e. the `OpenVinoTensorBuffer*` returned by
 // LiteRtGetTensorBufferCustomTensorBufferHandle (for the NPU and GPU devices,
 // a host tensor allocated by the device's remote context). The result is a
-// non-owning ov::Tensor view of `tensor_type` onto the source's memory; the
+// non-owning OpenVINO tensor view of `tensor_type` onto the source's memory; the
 // source must outlive it.
 LiteRtStatus ImportOpenVinoTensorBuffer(
     LiteRtGpuDeviceId device_id, LiteRtGpuQueueId queue_id,
@@ -109,7 +107,7 @@ LiteRtStatus ImportOpenVinoTensorBuffer(
     return kLiteRtStatusErrorInvalidArgument;
   }
   auto* source = static_cast<OpenVinoTensorBuffer*>(hw_buffer_handle);
-  litert::Expected<ov::Tensor> source_tensor = source->GetOVTensor();
+  litert::Expected<OvTensorPtr> source_tensor = source->GetOVTensor();
   if (!source_tensor) {
     LITERT_LOG(LITERT_ERROR, "Source OpenVino tensor buffer has no data: %s",
                source_tensor.Error().Message().c_str());
@@ -117,17 +115,18 @@ LiteRtStatus ImportOpenVinoTensorBuffer(
   }
   // The view must stay within the source's memory; Wrap() only checks that
   // the view's tensor fits in `bytes`.
-  if (bytes > source_tensor->get_byte_size()) {
+  const size_t source_bytes = OvTensorByteSize(*source_tensor);
+  if (bytes > source_bytes) {
     LITERT_LOG(LITERT_ERROR,
                "Cannot import %zu bytes from an OpenVino tensor buffer of %zu "
                "bytes.",
-               bytes, source_tensor->get_byte_size());
+               bytes, source_bytes);
     return kLiteRtStatusErrorInvalidArgument;
   }
   auto memory_info = std::make_unique<HwMemoryInfo>();
   auto custom_tensor_buffer = std::make_unique<OpenVinoTensorBuffer>();
-  litert::Expected<void> result =
-      custom_tensor_buffer->Wrap(*tensor_type, source_tensor->data(), bytes);
+  litert::Expected<void> result = custom_tensor_buffer->Wrap(
+      *tensor_type, OvTensorData(*source_tensor), bytes);
   if (!result) {
     LITERT_LOG(LITERT_ERROR, "Failed to wrap OpenVino tensor buffer: %s",
                result.Error().Message().c_str());
@@ -210,8 +209,7 @@ LiteRtStatus DispatchGetBuildId(const char** build_id) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   static const auto* const build_id_str = new std::string([] {
-    const std::string openvino_ver_str =
-        litert::openvino::GetOpenVINOVersionString();
+    const std::string openvino_ver_str = "OpenVINO " + OvVersionString();
     return absl::StrFormat("Intel OpenVINO Dispatch API version %d.%d.%d, %s",
                            LITERT_API_VERSION_MAJOR, LITERT_API_VERSION_MINOR,
                            LITERT_API_VERSION_PATCH, openvino_ver_str);
@@ -253,7 +251,7 @@ LiteRtStatus DispatchDeviceContextCreate(
                  context.Error().Message().c_str());
       return context.Error().Status();
     }
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR, "Exception in Dispatch device_context_create: %s",
                e.what());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -324,7 +322,7 @@ LiteRtStatus DispatchRegisterTensorBuffer(
       *tensor_buffer_handle = *status;
       return kLiteRtStatusOk;
     }
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR, "Exception in Dispatch register_tensor_buffer: %s",
                e.what());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -349,7 +347,7 @@ LiteRtStatus DispatchUnregisterTensorBuffer(
     } else {
       return kLiteRtStatusOk;
     }
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR,
                "Exception in Dispatch unregister_tensor_buffer: %s", e.what());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -378,7 +376,7 @@ LiteRtStatus DispatchInvocationContextCreate(
     }
     *invocation_context = context->release();
     return kLiteRtStatusOk;
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR,
                "Exception in Dispatch invocation_context_create: %s", e.what());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -413,7 +411,7 @@ LiteRtStatus DispatchAttachInput(
       return status.Error().Status();
     }
     return kLiteRtStatusOk;
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR, "Exception in Dispatch attach_input: %s",
                e.what());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -432,7 +430,7 @@ LiteRtStatus DispatchAttachOutput(
       return status.Error().Status();
     }
     return kLiteRtStatusOk;
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR, "Exception in Dispatch attach_output: %s",
                e.what());
     return kLiteRtStatusErrorRuntimeFailure;
@@ -474,7 +472,7 @@ LiteRtStatus DispatchInvoke(
       return status.Error().Status();
     }
     return kLiteRtStatusOk;
-  } catch (const ov::Exception& e) {
+  } catch (const std::exception& e) {
     LITERT_LOG(LITERT_ERROR, "Exception in Dispatch invoke: %s", e.what());
     return kLiteRtStatusErrorRuntimeFailure;
   }

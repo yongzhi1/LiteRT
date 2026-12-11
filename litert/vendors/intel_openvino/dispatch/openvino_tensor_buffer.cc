@@ -21,9 +21,6 @@
 #include <string>
 #include <vector>
 
-#include "openvino/core/except.hpp"
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -32,42 +29,45 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/intel_openvino/dispatch/openvino_shared_core.h"
-#include "litert/vendors/intel_openvino/utils.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 namespace {
 
-// Converts the tensor type's dimensions to an ov::Shape, rejecting ranks that
-// exceed the fixed-size `dimensions` array and negative (dynamic) dimensions,
-// which would otherwise wrap to huge size_t values.
-litert::Expected<ov::Shape> ToOvShape(
+using litert::openvino::AdoptOvTensor;
+using litert::openvino::OvError;
+using litert::openvino::OvShapeView;
+using litert::openvino::OvTensorByteSize;
+using litert::openvino::OvTensorData;
+using litert::openvino::OvTensorPtr;
+
+// Converts the tensor type's dimensions to OpenVINO dimensions, rejecting
+// ranks that exceed the fixed-size `dimensions` array and negative (dynamic)
+// dimensions.
+litert::Expected<std::vector<int64_t>> ToOvShape(
     const LiteRtRankedTensorType& tensor_type) {
   if (tensor_type.layout.rank > LITERT_TENSOR_MAX_RANK) {
     return litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
                               "Tensor rank exceeds LITERT_TENSOR_MAX_RANK.");
   }
-  std::vector<size_t> ov_shape_vec(tensor_type.layout.rank);
-  for (size_t i = 0; i < ov_shape_vec.size(); i++) {
+  std::vector<int64_t> ov_shape(tensor_type.layout.rank);
+  for (size_t i = 0; i < ov_shape.size(); i++) {
     const int32_t dimension = tensor_type.layout.dimensions[i];
     if (dimension < 0) {
       return litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
                                 "Tensor dimensions must be non-negative.");
     }
-    ov_shape_vec[i] = static_cast<size_t>(dimension);
+    ov_shape[i] = dimension;
   }
-  // Use the out-of-line std::vector constructor rather than the inline
-  // iterator-range template, so that the shape's storage is allocated inside
-  // OpenVINO, which also frees it in its out-of-line ov::Shape::~Shape().
-  // Allocating here and freeing there is an alloc-dealloc mismatch under ASan.
-  return ov::Shape(ov_shape_vec);
+  return ov_shape;
 }
 
 // Maps the tensor type's element type to an OpenVINO element type, rejecting
 // types OpenVINO tensors can't be created with.
-litert::Expected<ov::element::Type> ToOvElementType(
+litert::Expected<ov_element_type_e> ToOvElementType(
     const LiteRtRankedTensorType& tensor_type) {
-  ov::element::Type ov_element_type =
-      litert::openvino::MapLiteTypeToOV(tensor_type.element_type);
-  if (ov_element_type == ov::element::dynamic) {
+  const ov_element_type_e ov_element_type =
+      litert::openvino::MapLiteTypeToOv(tensor_type.element_type);
+  if (ov_element_type == DYNAMIC) {
     return litert::Unexpected(kLiteRtStatusErrorUnsupported,
                               "Unsupported element type for OpenVINO tensor.");
   }
@@ -109,20 +109,17 @@ litert::Expected<void> OpenVinoTensorBuffer::Wrap(
   LITERT_ASSIGN_OR_RETURN(element_type_, ToOvElementType(tensor_type));
   LITERT_ASSIGN_OR_RETURN(shape_, ToOvShape(tensor_type));
 
-  // ov::Tensor over an external pointer never frees it, so destroying this
-  // wrapper leaves the owner's memory intact. This is reached from C
-  // callbacks, so don't let OpenVINO exceptions escape.
-  try {
-    ov_tensor_ = ov::Tensor(element_type_, shape_, host_memory);
-  } catch (const ov::Exception& e) {
-    ov_tensor_ = ov::Tensor();
-    return litert::Unexpected(
-        kLiteRtStatusErrorRuntimeFailure,
-        std::string("Failed to wrap memory as an OpenVINO tensor: ") +
-            e.what());
+  // A tensor over an external pointer never frees it, so destroying this
+  // wrapper leaves the owner's memory intact.
+  ov_tensor_t* tensor = nullptr;
+  const ov_status_e status = ov_tensor_create_from_host_ptr(
+      element_type_, OvShapeView(shape_), host_memory, &tensor);
+  if (status != OK) {
+    return OvError(status, "Failed to wrap memory as an OpenVINO tensor");
   }
-  if (ov_tensor_.get_byte_size() > size) {
-    ov_tensor_ = ov::Tensor();
+  ov_tensor_ = AdoptOvTensor(tensor);
+  if (OvTensorByteSize(ov_tensor_) > size) {
+    ov_tensor_.reset();
     return litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
                               "Wrapped memory is smaller than the tensor.");
   }
@@ -147,30 +144,31 @@ litert::Expected<void> OpenVinoTensorBuffer::Materialize(const char* why) {
   if (ov_tensor_) return {};
   // TODO:: Release the shared OpenVINO Core.
   const std::string device = OpenVINOSharedCore::GetInstance()->GetDevice();
-  // This is reached from C callbacks, so don't let OpenVINO exceptions escape.
-  try {
-    if (device == "NPU" || device == "GPU") {
-      auto context = OpenVINOSharedCore::GetInstance()->GetRemoteContext();
-      ov_tensor_ = context.create_host_tensor(element_type_, shape_);
-    } else {
-      ov_tensor_ = ov::Tensor(element_type_, shape_);
-    }
-  } catch (const ov::Exception& e) {
-    ov_tensor_ = ov::Tensor();
-    return litert::Unexpected(
-        kLiteRtStatusErrorRuntimeFailure,
-        std::string("Failed to allocate OpenVINO tensor: ") + e.what());
+  ov_tensor_t* tensor = nullptr;
+  ov_status_e status;
+  if (device == "NPU" || device == "GPU") {
+    LITERT_ASSIGN_OR_RETURN(
+        auto context, OpenVINOSharedCore::GetInstance()->GetRemoteContext());
+    status = ov_remote_context_create_host_tensor(
+        context.get(), element_type_, OvShapeView(shape_), &tensor);
+  } else {
+    status = ov_tensor_create(element_type_, OvShapeView(shape_), &tensor);
   }
-  std::memset(ov_tensor_.data(), 0, ov_tensor_.get_byte_size());
+  if (status != OK) {
+    return OvError(status, "Failed to allocate OpenVINO tensor");
+  }
+  ov_tensor_ = AdoptOvTensor(tensor);
+  const size_t bytes = OvTensorByteSize(ov_tensor_);
+  std::memset(OvTensorData(ov_tensor_), 0, bytes);
   LITERT_LOG(LITERT_VERBOSE, "OV buffer %s created on %s (%zu B)",
-             shape_.to_string().c_str(), why, ov_tensor_.get_byte_size());
+             litert::openvino::OvShapeToString(shape_).c_str(), why, bytes);
   return {};
 }
 
 litert::Expected<void*> OpenVinoTensorBuffer::GetTensorData() {
   absl::MutexLock lock(mutex_);
   LITERT_RETURN_IF_ERROR(Materialize("lock"));
-  return ov_tensor_.data();
+  return OvTensorData(ov_tensor_);
 }
 
 litert::Expected<void> OpenVinoTensorBuffer::Clear() {
@@ -179,11 +177,13 @@ litert::Expected<void> OpenVinoTensorBuffer::Clear() {
     return litert::Unexpected(kLiteRtStatusErrorInvalidArgument,
                               "The tensor didn't allocate.");
   }
-  if (ov_tensor_) std::memset(ov_tensor_.data(), 0, ov_tensor_.get_byte_size());
+  if (ov_tensor_) {
+    std::memset(OvTensorData(ov_tensor_), 0, OvTensorByteSize(ov_tensor_));
+  }
   return {};
 }
 
-litert::Expected<ov::Tensor> OpenVinoTensorBuffer::GetOVTensor() {
+litert::Expected<OvTensorPtr> OpenVinoTensorBuffer::GetOVTensor() {
   absl::MutexLock lock(mutex_);
   LITERT_RETURN_IF_ERROR(Materialize("register"));
   return ov_tensor_;

@@ -20,27 +20,16 @@
 #include <chrono>  // NOLINT
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <exception>
 #include <future>  // NOLINT
-#include <ios>
-#include <istream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <ratio>  // NOLINT
-#include <streambuf>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-#include "openvino/core/any.hpp"
-#include "openvino/core/except.hpp"  // NOLINT
-#include "openvino/runtime/compiled_model.hpp"
-#include "openvino/runtime/file_handle.hpp"
-#include "openvino/runtime/intel_npu/properties.hpp"  // NOLINT
-#include "openvino/runtime/properties.hpp"            // NOLINT
-#include "openvino/runtime/tensor.hpp"
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/cc/options/litert_intel_openvino_options.h"
 #if defined(__ANDROID__)
@@ -65,97 +54,17 @@
 #include "litert/vendors/intel_openvino/bytecode_header.h"
 #include "litert/vendors/intel_openvino/compiler/global_graph.h"
 #include "litert/vendors/intel_openvino/dispatch/mapped_pages.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 #include "litert/vendors/intel_openvino/dispatch/weight_bank_runtime.h"
-#include "litert/vendors/intel_openvino/hfa_history.h"
-#include "litert/vendors/intel_openvino/openvino_version_info.h"
-#include "litert/vendors/intel_openvino/utils.h"
 
 namespace {
-// This class is copied from the OpenVINO codebase with minor modifications
-// for Google C++ Style Guide compliance. It wraps a pre-allocated memory
-// buffer to provide a std::streambuf interface, enabling zero-copy stream
-// reading.
-//
-// TODO(b/449624371): Remove SharedStreamBuffer once OpenVINO provides a
-// public equivalent.
-class SharedStreamBuffer : public std::streambuf {
- public:
-  SharedStreamBuffer(const char* data, size_t size)
-      : data_(data), size_(size), offset_(0) {}
-  explicit SharedStreamBuffer(const void* data, size_t size)
-      : SharedStreamBuffer(reinterpret_cast<const char*>(data), size) {}
-
- protected:
-  // override std::streambuf methods
-  std::streamsize xsgetn(char* s, std::streamsize count) override {
-    auto real_count = std::min<std::streamsize>(size_ - offset_, count);
-    std::memcpy(s, data_ + offset_, real_count);
-    offset_ += real_count;
-    return real_count;
-  }
-
-  int_type underflow() override {
-    return (size_ == offset_) ? traits_type::eof()
-                              : traits_type::to_int_type(*(data_ + offset_));
-  }
-
-  int_type uflow() override {
-    return (size_ == offset_) ? traits_type::eof()
-                              : traits_type::to_int_type(*(data_ + offset_++));
-  }
-
-  std::streamsize showmanyc() override { return size_ - offset_; }
-
-  pos_type seekpos(pos_type pos, std::ios_base::openmode which) override {
-    return seekoff(pos, std::ios_base::beg, which);
-  }
-
-  pos_type seekoff(off_type off, std::ios_base::seekdir dir,
-                   std::ios_base::openmode which) override {
-    if (which != std::ios_base::in) {
-      return pos_type(off_type(-1));
-    }
-
-    size_t new_offset;
-    switch (dir) {
-      case std::ios_base::beg:
-        new_offset = off;
-        break;
-      case std::ios_base::cur:
-        new_offset = offset_ + off;
-        break;
-      case std::ios_base::end:
-        new_offset = size_ + off;
-        break;
-      default:
-        return pos_type(off_type(-1));
-    }
-
-    // Check bounds
-    if (new_offset > size_) {
-      return pos_type(off_type(-1));
-    }
-
-    offset_ = new_offset;
-    return pos_type(offset_);
-  }
-
-  // Non-virtual overload with default argument for backward compatibility
-  pos_type seekoff(off_type off, std::ios_base::seekdir dir) {
-    return seekoff(off, dir, std::ios_base::in);
-  }
-
- private:
-  const char* data_;
-  const size_t size_;
-  size_t offset_;
-};
 
 // Extracts supported runtime configuration options and performance mode from
-// IntelOpenVinoOptions to apply to ov::Core::import_model.
-ov::AnyMap ExtractDispatchRuntimeProperties(
+// IntelOpenVinoOptions to apply when the model is imported. Names and values
+// are the strings the OpenVINO C API takes.
+std::map<std::string, std::string> ExtractDispatchRuntimeProperties(
     const ::litert::intel_openvino::IntelOpenVinoOptions* intel_openvino_opts) {
-  ov::AnyMap properties;
+  std::map<std::string, std::string> properties;
   if (intel_openvino_opts == nullptr) {
     return properties;
   }
@@ -172,20 +81,17 @@ ov::AnyMap ExtractDispatchRuntimeProperties(
   }
 
   // 2. Set performance mode hint if not explicitly configured in configs_map
-  if (properties.find(ov::hint::performance_mode.name()) == properties.end()) {
+  if (properties.find("PERFORMANCE_HINT") == properties.end()) {
     switch (intel_openvino_opts->GetPerformanceMode()) {
       case kLiteRtIntelOpenVinoPerformanceModeThroughput:
-        properties[ov::hint::performance_mode.name()] =
-            ov::hint::PerformanceMode::THROUGHPUT;
+        properties["PERFORMANCE_HINT"] = "THROUGHPUT";
         break;
       case kLiteRtIntelOpenVinoPerformanceModeCumulativeThroughput:
-        properties[ov::hint::performance_mode.name()] =
-            ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT;
+        properties["PERFORMANCE_HINT"] = "CUMULATIVE_THROUGHPUT";
         break;
       case kLiteRtIntelOpenVinoPerformanceModeLatency:
       default:
-        properties[ov::hint::performance_mode.name()] =
-            ov::hint::PerformanceMode::LATENCY;
+        properties["PERFORMANCE_HINT"] = "LATENCY";
         break;
     }
   }
@@ -268,11 +174,11 @@ bool LiteRtDispatchInvocationContextT::TryReleaseImported() {
 
 void LiteRtDispatchInvocationContextT::ReleaseImportedLocked() {
   if (!imported_) return;
-  // Dropping the infer request drops the last reference to this node's
-  // ov::CompiledModel. bound_weights_ are views the request borrowed, so they
-  // go with it. attached_inputs_/attached_outputs_ are kept on purpose.
-  hfa_history_.reset();
-  infer_request_ = {};
+  // Freeing the infer request and the compiled model drops this node's
+  // imported blob. bound_weights_ are views the request borrowed, so they go
+  // with it. attached_inputs_/attached_outputs_ are kept on purpose.
+  infer_request_.reset();
+  compiled_model_.reset();
   bound_weights_.clear();
   // The next import creates a new compiled model at the default priority.
   requested_model_priority_.reset();
@@ -543,119 +449,134 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::ImportLocked() {
     }
   }
 
-  SharedStreamBuffer membuf(static_cast<const char*>(exec_bytecode_ptr),
-                            exec_bytecode_size);
-  std::istream model_stream(&membuf);
-  if (!model_stream) {
-    return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                         "Failed to open model bytecode stream");
+  static std::atomic<bool> version_logged{false};
+  if (!version_logged.exchange(true, std::memory_order_relaxed)) {
+    LITERT_LOG(LITERT_INFO, "OpenVINO Dispatch: OpenVINO %s (C API)",
+               litert::openvino::OvVersionString().c_str());
   }
 
-  ov::CompiledModel compiled_model;
-  try {
-    litert::openvino::LogOpenVINOVersionInfoOnce("OpenVINO Dispatch",
-                                                 device.c_str());
-    ov::AnyMap import_properties = runtime_properties_;
+  // Property name -> value. Through the C API every value is a string, except
+  // the handle provider, which is passed by address.
+  std::map<std::string, std::string> import_properties = runtime_properties_;
+  ov_file_handle_provider_t handle_provider = {nullptr, nullptr};
 
-    if (npu_shared) {
-      // Hand the deduplicated pool to NPUW. Two ways, preferred first:
-      //
-      //  1. Straight out of the model file: the bank gives NPUW a descriptor
-      //     seeked to the pool's offset, NPUW reads that position back and
-      //     maps [pool, EOF). Nothing is copied, nothing is written to disk,
-      //     and the pool is paged in by NPUW's own per-weight mappings.
-      //  2. Staged to a temp file via ov::weights_path, when (1) is not
-      //     possible -- a model loaded from memory, or Windows, where the
-      //     model fd belongs to another module's C runtime. The temp file is
-      //     a byte-for-byte copy of the pool starting at byte 0.
-      //
-      // Either way the mapping NPUW ends up with starts at the pool, so each
-      // Constant's pool-relative bin_offset resolves as data() + bin_offset.
-      // The bank is owned by this device context, i.e. by the CompiledModel,
-      // and shared by all of its partitions: it resolves once per model.
-      litert::openvino::PoolSource pool_source;
-      pool_source.data = pool_ptr;
-      pool_source.size = pool_size;
-      if (exec_bytecode_buffer->fd >= 0) {
-        const auto* buf_base =
-            static_cast<const uint8_t*>(exec_bytecode_buffer->base_addr);
-        pool_source.fd = exec_bytecode_buffer->fd;
-        pool_source.file_offset =
-            static_cast<uint64_t>(
-                exec_bytecode_buffer->alloc_base_file_offset) +
-            static_cast<uint64_t>(pool_ptr - buf_base);
-      }
-      // NPU_USE_NPUW is required or the plain NPU plugin rejects the NPUW blob;
-      // a weight source (handle provider or WEIGHTS_PATH) + ENABLE_WEIGHTLESS
-      // are required or NPUW asserts "Blob is weightless but no WEIGHTS_PATH
-      // nor MODEL_PTR property is provided!".
-      import_properties["NPU_USE_NPUW"] = std::string("YES");
-      import_properties[ov::enable_weightless.name()] = true;
-      ov::FileHandleProvider handle_provider =
-          device_context_.NpuBank().MakeHandleProvider(pool_source);
-      if (handle_provider) {
-        // Set by literal key: npuw_private_properties.hpp is not shipped in
-        // the OpenVINO runtime SDK.
-        import_properties["NPUW_WEIGHTS_HANDLE_PROVIDER"] =
-            std::move(handle_provider);
-        LITERT_LOG(LITERT_INFO,
-                   "GlobalGraph: importing weightless NPU blob with the pool "
-                   "(%zu bytes) mapped in place from the model file",
-                   pool_size);
-      } else {
-        const std::string bank_path =
-            device_context_.NpuBank().EnsureOnDisk(pool_source);
-        if (bank_path.empty()) {
-          return litert::Error(
-              kLiteRtStatusErrorRuntimeFailure,
-              "Failed to stage shared weights bank to a temp file");
-        }
-        import_properties[ov::weights_path.name()] = bank_path;
-        LITERT_LOG(LITERT_INFO,
-                   "GlobalGraph: importing weightless NPU blob with "
-                   "WEIGHTS_PATH='%s' (%zu byte pool)",
-                   bank_path.c_str(), pool_size);
-      }
-      compiled_model =
-          core->import_model(model_stream, device, import_properties);
-    } else {
-      compiled_model =
-          core->import_model(model_stream, device, import_properties);
+  if (npu_shared) {
+    // Hand the deduplicated pool to NPUW. Two ways, preferred first:
+    //
+    //  1. Straight out of the model file: the bank gives NPUW a descriptor
+    //     seeked to the pool's offset, NPUW reads that position back and
+    //     maps [pool, EOF). Nothing is copied, nothing is written to disk,
+    //     and the pool is paged in by NPUW's own per-weight mappings.
+    //  2. Staged to a temp file via WEIGHTS_PATH, when (1) is not
+    //     possible -- a model loaded from memory, or Windows, where the
+    //     model fd belongs to another module's C runtime. The temp file is
+    //     a byte-for-byte copy of the pool starting at byte 0.
+    //
+    // Either way the mapping NPUW ends up with starts at the pool, so each
+    // Constant's pool-relative bin_offset resolves as data() + bin_offset.
+    // The bank is owned by this device context, i.e. by the CompiledModel,
+    // and shared by all of its partitions: it resolves once per model.
+    litert::openvino::PoolSource pool_source;
+    pool_source.data = pool_ptr;
+    pool_source.size = pool_size;
+    if (exec_bytecode_buffer->fd >= 0) {
+      const auto* buf_base =
+          static_cast<const uint8_t*>(exec_bytecode_buffer->base_addr);
+      pool_source.fd = exec_bytecode_buffer->fd;
+      pool_source.file_offset =
+          static_cast<uint64_t>(exec_bytecode_buffer->alloc_base_file_offset) +
+          static_cast<uint64_t>(pool_ptr - buf_base);
     }
-  } catch (const std::exception& e) {
-    return litert::Error(kLiteRtStatusErrorRuntimeFailure, e.what());
+    // NPU_USE_NPUW is required or the plain NPU plugin rejects the NPUW blob;
+    // a weight source (handle provider or WEIGHTS_PATH) + ENABLE_WEIGHTLESS
+    // are required or NPUW asserts "Blob is weightless but no WEIGHTS_PATH
+    // nor MODEL_PTR property is provided!".
+    import_properties["NPU_USE_NPUW"] = "YES";
+    import_properties["ENABLE_WEIGHTLESS"] = "YES";
+    handle_provider = device_context_.NpuBank().MakeHandleProvider(pool_source);
+    if (handle_provider.open != nullptr) {
+      LITERT_LOG(LITERT_INFO,
+                 "GlobalGraph: importing weightless NPU blob with the pool "
+                 "(%zu bytes) mapped in place from the model file",
+                 pool_size);
+    } else {
+      const std::string bank_path =
+          device_context_.NpuBank().EnsureOnDisk(pool_source);
+      if (bank_path.empty()) {
+        return litert::Error(
+            kLiteRtStatusErrorRuntimeFailure,
+            "Failed to stage shared weights bank to a temp file");
+      }
+      import_properties["WEIGHTS_PATH"] = bank_path;
+      LITERT_LOG(LITERT_INFO,
+                 "GlobalGraph: importing weightless NPU blob with "
+                 "WEIGHTS_PATH='%s' (%zu byte pool)",
+                 bank_path.c_str(), pool_size);
+    }
   }
-  // The payload has been consumed; its pages need not stay resident.
+
+  std::vector<ov_property_t> properties;
+  properties.reserve(import_properties.size() + 1);
+  for (const auto& [key, value] : import_properties) {
+    properties.push_back({key.c_str(), value.c_str()});
+  }
+  if (handle_provider.open != nullptr) {
+    properties.push_back(
+        {ov_property_key_npuw_weights_handle_provider, &handle_provider});
+  }
+
+  // The blob is imported straight from the model buffer, which outlives this
+  // context (see exec_bytecode_buffer_): the NPU plugin keeps using the
+  // buffer after the import returns.
+  ov_compiled_model_t* raw_model = nullptr;
+  ov_status_e status = ov_core_import_model_props(
+      core.get(), static_cast<const char*>(exec_bytecode_ptr),
+      exec_bytecode_size, device.c_str(), properties.size(), properties.data(),
+      &raw_model);
+  if (status != OK) {
+    return litert::openvino::OvError(status, "Failed to import the model");
+  }
+  litert::openvino::OvCompiledModelPtr compiled_model =
+      litert::openvino::AdoptOvCompiledModel(raw_model);
+  // Paged out, not freed: the plugin reads the payload again on first use.
   litert::openvino::ReleaseMappedPagesFromWorkingSet(exec_bytecode_ptr,
                                                      exec_bytecode_size);
 
-  infer_request_ = compiled_model.create_infer_request();
-  hfa_history_ = litert::openvino::HfaHistoryReporter::Find(
-      compiled_model, infer_request_,
-      function_name_.empty() ? "<unnamed>" : function_name_);
+  ov_infer_request_t* raw_request = nullptr;
+  status =
+      ov_compiled_model_create_infer_request(compiled_model.get(), &raw_request);
+  if (status != OK) {
+    return litert::openvino::OvError(status,
+                                     "Failed to create the infer request");
+  }
+  litert::openvino::OvInferRequestPtr infer_request =
+      litert::openvino::AdoptOvInferRequest(raw_request);
 
   // Bind the shared weights onto the infer request and hold the views for its
-  // lifetime (set_input_tensor does not take ownership). GPU only: NPU weights
-  // are resolved inside NPUW from the mmapped temp file, so nothing to bind.
-  bound_weights_.clear();
+  // lifetime. GPU only: NPU weights are resolved inside NPUW from the model
+  // file or the staged temp file, so nothing to bind.
+  std::vector<litert::openvino::OvTensorPtr> bound_weights;
   if (gpu_shared) {
-    // Reuse the graph parsed above (its buffer spans alias
-    // exec_bytecode_buffer, which outlives this context) -- no second parse,
-    // no pool copy. The GPU bank resolves each const_map buffer_id to its pool
-    // bytes via the graph's ascending-id BufferEntry list.
     LITERT_ASSIGN_OR_RETURN(
         std::vector<litert::openvino::BoundWeight> bound,
-        device_context_.GpuBank().Bind(*core, *global_graph, compiled_model,
-                                       selected_const_map));
-    bound_weights_.reserve(bound.size());
+        device_context_.GpuBank().Bind(*global_graph, selected_const_map));
+    bound_weights.reserve(bound.size());
     for (auto& b : bound) {
-      infer_request_.set_input_tensor(b.input_index, b.view);
-      bound_weights_.push_back(std::move(b.view));
+      status = ov_infer_request_set_input_tensor_by_index(
+          infer_request.get(), b.input_index, b.view.get());
+      if (status != OK) {
+        return litert::openvino::OvError(status,
+                                         "Failed to bind a shared weight");
+      }
+      bound_weights.push_back(std::move(b.view));
     }
     LITERT_LOG(LITERT_INFO, "GlobalGraph: bound %zu shared weights on GPU",
-               bound_weights_.size());
+               bound_weights.size());
   }
 
+  compiled_model_ = std::move(compiled_model);
+  infer_request_ = std::move(infer_request);
+  bound_weights_ = std::move(bound_weights);
   imported_bytes_ = exec_bytecode_size;
 
   LITERT_LOG(LITERT_INFO, "Openvino InvocationContext import SUCCESS ('%s')",
@@ -723,11 +644,15 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
 
 litert::Expected<void> LiteRtDispatchInvocationContextT::BindInput(
     int graph_input_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
-  LITERT_ASSIGN_OR_RETURN(ov::Tensor ov_tensor,
+  LITERT_ASSIGN_OR_RETURN(litert::openvino::OvTensorPtr ov_tensor,
                           device_context_.getOVTensor(tensor_buffer_handle));
   // TODO: visit this if need to maintain graph indices for inputs and outputs
   // in dispatch_api
-  infer_request_.set_input_tensor(graph_input_index, ov_tensor);
+  const ov_status_e status = ov_infer_request_set_input_tensor_by_index(
+      infer_request_.get(), graph_input_index, ov_tensor.get());
+  if (status != OK) {
+    return litert::openvino::OvError(status, "Failed to set an input tensor");
+  }
   return {};
 }
 
@@ -741,11 +666,15 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
 
 litert::Expected<void> LiteRtDispatchInvocationContextT::BindOutput(
     int graph_output_index, LiteRtTensorBufferHandle tensor_buffer_handle) {
-  LITERT_ASSIGN_OR_RETURN(ov::Tensor ov_tensor,
+  LITERT_ASSIGN_OR_RETURN(litert::openvino::OvTensorPtr ov_tensor,
                           device_context_.getOVTensor(tensor_buffer_handle));
   // TODO: visit this if need to maintain graph indices for inputs and outputs
   // in dispatch_api
-  infer_request_.set_output_tensor(graph_output_index, ov_tensor);
+  const ov_status_e status = ov_infer_request_set_output_tensor_by_index(
+      infer_request_.get(), graph_output_index, ov_tensor.get());
+  if (status != OK) {
+    return litert::openvino::OvError(status, "Failed to set an output tensor");
+  }
   return {};
 }
 
@@ -755,26 +684,23 @@ namespace {
 // State shared with the NPU HAL hook's callbacks for one inference. The hook
 // calls back on the invoking thread; nothing OpenVINO crosses into it.
 struct GatedRun {
-  ov::InferRequest* request;
+  ov_infer_request_t* request;
   int timeout_ms;
   // Set once the hook has called start. After that, a failure must not be
   // retried by running the inference again.
   bool started = false;
   bool timed_out = false;
-  // OpenVINO exception message; exceptions must not cross the C callbacks.
+  // OpenVINO error text for a failed start or wait.
   std::optional<std::string> error;
 };
 
 void GatedStart(void* user) {
   auto* run = static_cast<GatedRun*>(user);
   run->started = true;
-  try {
-    run->request->start_async();
-  } catch (const std::exception& e) {
+  const ov_status_e status = ov_infer_request_start_async(run->request);
+  if (status != OK) {
     // `start` returns void, so the failure is reported through `wait`.
-    run->error = e.what();
-  } catch (...) {
-    run->error = "unknown exception";
+    run->error = litert::openvino::OvErrorMessage(status);
   }
 }
 
@@ -785,20 +711,18 @@ void GatedStart(void* user) {
 int GatedWait(void* user, uint64_t /*timeout_ns*/) {
   auto* run = static_cast<GatedRun*>(user);
   if (run->error.has_value()) return litert::openvino::kGatedWaitFailed;
-  try {
-    if (!run->request->wait_for(std::chrono::milliseconds(run->timeout_ms))) {
-      // Known limitation: the request is not cancelled (the Intel NPU plugin
-      // does not support cancel), so it may still be running. The hook reports
-      // the NPU HAL work as ended when this returns non-zero, and the next
-      // invoke gets ov::Busy until the device finishes.
-      run->timed_out = true;
-      return litert::openvino::kGatedWaitFailed;
-    }
-  } catch (const std::exception& e) {
-    run->error = e.what();
+  const ov_status_e status =
+      ov_infer_request_wait_for(run->request, run->timeout_ms);
+  if (status == RESULT_NOT_READY) {
+    // Known limitation: the request is not cancelled (the Intel NPU plugin
+    // does not support cancel), so it may still be running. The hook reports
+    // the NPU HAL work as ended when this returns non-zero, and the next
+    // invoke gets REQUEST_BUSY until the device finishes.
+    run->timed_out = true;
     return litert::openvino::kGatedWaitFailed;
-  } catch (...) {
-    run->error = "unknown exception";
+  }
+  if (status != OK) {
+    run->error = litert::openvino::OvErrorMessage(status);
     return litert::openvino::kGatedWaitFailed;
   }
   return litert::openvino::kGatedWaitOk;
@@ -812,9 +736,6 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::Invoke() {
   // graph with no attachable I/O still works.
   absl::ReaderMutexLock use(use_mutex_);
   LITERT_RETURN_IF_ERROR(EnsureImported());
-  if (hfa_history_) {
-    LITERT_RETURN_IF_ERROR(hfa_history_->Update(infer_request_));
-  }
 #if defined(LITERT_INTEL_OPENVINO_NPU_HAL)
   const LiteRtSchedulingInfo* scheduling_info = GetSchedulingInfo();
   const bool has_job_priority =
@@ -849,41 +770,30 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::Invoke() {
                                      : litert::openvino::kDefaultJobPriority;
     // The hook owns the priority model and maps the result to the OpenVINO
     // hint.
-    const std::optional<ov::hint::Priority> ov_priority =
+    const std::optional<std::string_view> ov_priority =
         litert::openvino::ResolveOvModelPriority(job_priority, original_uid);
     if (ov_priority.has_value() && ov_priority != requested_model_priority_) {
       // Best-effort: a plugin that rejects the model-priority property must not
-      // fail the invoke.
-      try {
-        auto compiled_model = infer_request_.get_compiled_model();
-        compiled_model.set_property(ov::hint::model_priority(*ov_priority));
-        requested_model_priority_ = ov_priority;
-      } catch (const ov::Exception& e) {
-        // WORKAROUND for a C++ runtime mismatch across the library boundary.
-        // This library carries its own libc++, so its std::exception is a
-        // different type from the one OpenVINO's exceptions derive from, and
-        // the std::exception handler below misses them. ov::Exception is
-        // defined once, in libopenvino, so it matches. Remove this once the
-        // library and OpenVINO share one C++ runtime.
-        // OpenVINO before 26.5 does not implement this property on the NPUW
-        // compiled model: the priority is quietly ignored there.
+      // fail the invoke. OpenVINO before 26.5 does not implement this property
+      // on the NPUW compiled model.
+      const ov_property_t priority[] = {
+          {"MODEL_PRIORITY", ov_priority->data()}};
+      const ov_status_e status =
+          ov_compiled_model_set_properties(compiled_model_.get(), 1, priority);
+      if (status != OK) {
         LITERT_LOG(LITERT_WARNING,
                    "NPU HAL model priority not applied, ignoring: %s",
-                   e.what());
-        // Remember it anyway so a failing plugin is not retried every inference.
-        requested_model_priority_ = ov_priority;
-      } catch (const std::exception& e) {
-        LITERT_LOG(LITERT_WARNING,
-                   "NPU HAL model priority not applied, ignoring: %s",
-                   e.what());
-        requested_model_priority_ = ov_priority;
+                   litert::openvino::OvErrorMessage(status).c_str());
       }
+      // Remembered either way so a failing plugin is not retried every
+      // inference.
+      requested_model_priority_ = ov_priority;
     }
 
     // `run` and `ops` live on this stack frame. The hook calls start and wait
     // synchronously on this thread and does not use either one after
     // run_gated returns; the context it hands back is released below.
-    GatedRun run{&infer_request_, kInferRequestTimeoutMs};
+    GatedRun run{infer_request_.get(), kInferRequestTimeoutMs};
     const npu_hal_infer_ops_t ops = {sizeof(npu_hal_infer_ops_t), &GatedStart,
                                      &GatedWait, /*cancel=*/nullptr,
                                      /*get_output=*/nullptr};
@@ -927,11 +837,21 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::Invoke() {
     // Falls through to the direct path below.
   }
 #endif  // defined(LITERT_INTEL_OPENVINO_NPU_HAL)
-  infer_request_.start_async();
-  if (!infer_request_.wait_for(
-          std::chrono::milliseconds(kInferRequestTimeoutMs)))
+  ov_status_e status = ov_infer_request_start_async(infer_request_.get());
+  if (status != OK) {
+    return litert::openvino::OvError(status,
+                                     "Failed to start the inference request");
+  }
+  status =
+      ov_infer_request_wait_for(infer_request_.get(), kInferRequestTimeoutMs);
+  if (status == RESULT_NOT_READY) {
     return litert::Unexpected(
         kLiteRtStatusErrorRuntimeFailure,
         "Failed to execute inference request due to timeout");
+  }
+  if (status != OK) {
+    return litert::openvino::OvError(status,
+                                     "Failed to execute inference request");
+  }
   return {};
 }

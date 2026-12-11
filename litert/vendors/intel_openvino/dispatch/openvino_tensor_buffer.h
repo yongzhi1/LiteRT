@@ -17,17 +17,18 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/litert_model_types.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 // One LiteRT tensor buffer of type kLiteRtTensorBufferTypeOpenVINOTensorBuffer:
-// an ov::Tensor in host memory shared with the device (zero-copy on NPU/GPU).
+// an OpenVINO tensor in host memory shared with the device (zero-copy on
+// NPU/GPU).
 //
 // Memory is created lazily. Alloc() records only the element type and shape;
 // the host tensor is created, zero-filled, on first use: a Lock()
@@ -57,7 +58,7 @@ class OpenVinoTensorBuffer {
   // Wraps `host_memory`, the CPU-visible data pointer of an existing
   // OpenVINO tensor (for the NPU and GPU devices, a host tensor allocated
   // by the device's remote context, so the device can use it in place), as
-  // an ov::Tensor of `tensor_type` without taking ownership. Used to give a
+  // an OpenVINO tensor of `tensor_type` without taking ownership. Used to give a
   // smaller-context KV-cache signature a view onto the largest context's
   // KV-cache buffer for multi-signature NPU models.
   litert::Expected<void> Wrap(const LiteRtRankedTensorType& tensor_type,
@@ -69,7 +70,7 @@ class OpenVinoTensorBuffer {
 
   litert::Expected<void*> GetTensorData();
 
-  litert::Expected<ov::Tensor> GetOVTensor();
+  litert::Expected<litert::openvino::OvTensorPtr> GetOVTensor();
 
   // Zero the buffer (the LiteRT custom-buffer clear hook).
   litert::Expected<void> Clear();
@@ -82,9 +83,10 @@ class OpenVinoTensorBuffer {
 
   absl::Mutex mutex_;
   bool allocated_ ABSL_GUARDED_BY(mutex_) = false;  // Alloc() has run
-  ov::element::Type element_type_ ABSL_GUARDED_BY(mutex_);
-  ov::Shape shape_ ABSL_GUARDED_BY(mutex_);
-  ov::Tensor ov_tensor_ ABSL_GUARDED_BY(mutex_);  // empty until Materialize()
+  ov_element_type_e element_type_ ABSL_GUARDED_BY(mutex_) = DYNAMIC;
+  std::vector<int64_t> shape_ ABSL_GUARDED_BY(mutex_);
+  // Null until Materialize().
+  litert::openvino::OvTensorPtr ov_tensor_ ABSL_GUARDED_BY(mutex_);
   bool wrapped_ ABSL_GUARDED_BY(mutex_) = false;  // Wrap(): external memory
 };
 

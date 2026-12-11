@@ -33,9 +33,6 @@
 #include <utility>
 #include <vector>
 
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_layout.h"
@@ -49,16 +46,13 @@
 #include <unistd.h>
 #endif  // LITERT_HAS_AHWB_SUPPORT
 
-#include <openvino/runtime/intel_npu/level_zero/level_zero.hpp>  // NOLINT
-#include <openvino/runtime/remote_context.hpp>                   // NOLINT
-
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl  // NOLINT
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model.h"  // NOLINT
 #include "litert/c/litert_model_types.h"
 #include "litert/vendors/intel_openvino/dispatch/openvino_tensor_buffer.h"
-#include "litert/vendors/intel_openvino/utils.h"  // NOLINT
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
 litert::Expected<LiteRtDispatchDeviceContextT::Ptr>
 LiteRtDispatchDeviceContextT::Create(
@@ -165,10 +159,10 @@ litert::Expected<int> GetFdFromUnixHandle(AHardwareBuffer* ahwb) {
 
 namespace {
 
-// Builds an OpenVINO shape from an untrusted LiteRtRankedTensorType and
+// Builds OpenVINO dimensions from an untrusted LiteRtRankedTensorType and
 // validates that the resulting tensor fits within the buffer of `buffer_size`
 // bytes.
-litert::Expected<ov::Shape> BuildAndValidateShape(
+litert::Expected<std::vector<int64_t>> BuildAndValidateShape(
     const LiteRtRankedTensorType& tensor_type, size_t element_bit_width,
     size_t buffer_size) {
   const auto& layout = tensor_type.layout;
@@ -185,7 +179,7 @@ litert::Expected<ov::Shape> BuildAndValidateShape(
                               "Unsupported/unknown tensor element type");
   }
 
-  std::vector<size_t> ov_shape_vec(layout.rank);
+  std::vector<int64_t> ov_shape_vec(layout.rank);
   // Number of elements implied by the declared shape, computed in 64-bit with
   // overflow checks before it is multiplied by the element size.
   uint64_t num_elements = 1;
@@ -196,7 +190,7 @@ litert::Expected<ov::Shape> BuildAndValidateShape(
           kLiteRtStatusErrorInvalidArgument,
           "Dynamic/negative/zero tensor dimensions are not supported");
     }
-    ov_shape_vec[i] = static_cast<size_t>(dim);
+    ov_shape_vec[i] = dim;
     if (num_elements != 0 &&
         static_cast<uint64_t>(dim) >
             std::numeric_limits<uint64_t>::max() / num_elements) {
@@ -221,10 +215,7 @@ litert::Expected<ov::Shape> BuildAndValidateShape(
         "Declared tensor shape exceeds the mapped buffer size");
   }
 
-  // Use the out-of-line std::vector constructor rather than the inline
-  // iterator-range template, so that the shape's storage is allocated and freed
-  // inside OpenVINO across shared-library boundaries.
-  return ov::Shape(ov_shape_vec);
+  return ov_shape_vec;
 }
 
 }  // namespace
@@ -282,8 +273,8 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
     }
     case kLiteRtTensorBufferTypeDmaBuf: {
 #if LITERT_HAS_DMABUF_SUPPORT
-      ov::element::Type ov_element_type =
-          litert::openvino::MapLiteTypeToOV(tensor_type.element_type);
+      const ov_element_type_e ov_element_type =
+          litert::openvino::MapLiteTypeToOv(tensor_type.element_type);
       int buffer_fd;
       void* buffer_host_addr;
       LITERT_RETURN_IF_ERROR(
@@ -291,16 +282,16 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
               tensor_buffer, &buffer_host_addr, &buffer_fd),
           litert::Unexpected(kLiteRtStatusErrorRuntimeFailure,
                              "Failed to get DMA-BUF buffer"));
-      auto context = getCore()
-                         ->get_default_context("NPU")
-                         .as<ov::intel_npu::level_zero::ZeroContext>();
       LITERT_ASSIGN_OR_RETURN(
-          ov::Shape ov_shape,
-          BuildAndValidateShape(tensor_type, ov_element_type.bitwidth(),
-                                tensor_buffer_size));
+          auto ov_shape,
+          BuildAndValidateShape(
+              tensor_type, litert::openvino::OvElementBitWidth(ov_element_type),
+              tensor_buffer_size));
 
-      auto remote_tensor =
-          context.create_tensor(ov_element_type, ov_shape, buffer_fd);
+      LITERT_ASSIGN_OR_RETURN(
+          auto remote_tensor,
+          litert::openvino::OvCreateNpuDmaBufTensor(getCore(), ov_element_type,
+                                                    ov_shape, buffer_fd));
       return InsertTensor(RegisteredTensor{.tensor = remote_tensor});
 
 #else
@@ -312,8 +303,8 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
 
     case kLiteRtTensorBufferTypeAhwb: {
 #if LITERT_HAS_AHWB_SUPPORT
-      ov::element::Type ov_element_type =
-          litert::openvino::MapLiteTypeToOV(tensor_type.element_type);
+      const ov_element_type_e ov_element_type =
+          litert::openvino::MapLiteTypeToOv(tensor_type.element_type);
       AHardwareBuffer* ahwb;
       LITERT_RETURN_IF_ERROR(
           runtime_context_->get_tensor_buffer_ahwb(tensor_buffer, &ahwb),
@@ -321,17 +312,15 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
                              "Failed to get LiteRT Tensor Buffer for AHWB"));
 
       LITERT_ASSIGN_OR_RETURN(
-          ov::Shape ov_shape,
-          BuildAndValidateShape(tensor_type, ov_element_type.bitwidth(),
-                                tensor_buffer_size));
+          auto ov_shape,
+          BuildAndValidateShape(
+              tensor_type, litert::openvino::OvElementBitWidth(ov_element_type),
+              tensor_buffer_size));
 
       // Borrow the AHardwareBuffer's backing dma-buf fd. GetFdFromUnixHandle
       // returns a single fd owned by this scope; it is closed once mapped.
       LITERT_ASSIGN_OR_RETURN(int fd, GetFdFromUnixHandle(ahwb));
 
-      auto context = getCore()
-                         ->get_default_context("NPU")
-                         .as<ov::intel_npu::level_zero::ZeroContext>();
       // The mmap'd region is independent of the fd once mapped, so we close the
       // fd as soon as the mapping is established.
       void* buffer = mmap(nullptr, tensor_buffer_size, PROT_READ | PROT_WRITE,
@@ -344,7 +333,10 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
       CleanupAction cleanup([buffer, tensor_buffer_size]() {
         munmap(buffer, tensor_buffer_size);
       });
-      ov::Tensor ov_tensor(ov_element_type, ov_shape, buffer);
+      LITERT_ASSIGN_OR_RETURN(
+          auto ov_tensor,
+          litert::openvino::OvWrapHostMemory(ov_element_type, ov_shape,
+                                             buffer));
       return InsertTensor(
           RegisteredTensor{.tensor = ov_tensor, .cleanup = std::move(cleanup)});
 
@@ -358,10 +350,10 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
     case kLiteRtTensorBufferTypeHostMemory: {
       // Plain host buffers (e.g. buffers the LiteRT-LM executors allocate
       // on the CPU side and share between subgraphs) are bound zero-copy:
-      // wrap the caller's memory in an ov::Tensor instead of requiring an
+      // wrap the caller's memory in an OpenVINO tensor instead of requiring an
       // OpenVINO-allocated buffer.
-      ov::element::Type ov_element_type =
-          litert::openvino::MapLiteTypeToOV(tensor_type.element_type);
+      const ov_element_type_e ov_element_type =
+          litert::openvino::MapLiteTypeToOv(tensor_type.element_type);
       void* host_addr = nullptr;
       LITERT_RETURN_IF_ERROR(
           runtime_context_->get_tensor_buffer_host_memory(tensor_buffer,
@@ -377,12 +369,16 @@ LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
                                   "Tensor buffer offset exceeds buffer size");
       }
       LITERT_ASSIGN_OR_RETURN(
-          ov::Shape ov_shape,
-          BuildAndValidateShape(tensor_type, ov_element_type.bitwidth(),
-                                tensor_buffer_size - tensor_buffer_offset));
+          auto ov_shape,
+          BuildAndValidateShape(
+              tensor_type, litert::openvino::OvElementBitWidth(ov_element_type),
+              tensor_buffer_size - tensor_buffer_offset));
       void* offset_host_addr =
           static_cast<uint8_t*>(host_addr) + tensor_buffer_offset;
-      ov::Tensor host_tensor(ov_element_type, ov_shape, offset_host_addr);
+      LITERT_ASSIGN_OR_RETURN(
+          auto host_tensor,
+          litert::openvino::OvWrapHostMemory(ov_element_type, ov_shape,
+                                             offset_host_addr));
       return InsertTensor(RegisteredTensor{.tensor = host_tensor});
     }
 

@@ -24,21 +24,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "openvino/core/shape.hpp"
-#include "openvino/core/type/element_type.hpp"
-#include "openvino/runtime/intel_gpu/remote_properties.hpp"
-#include "openvino/runtime/remote_context.hpp"
-#include "openvino/runtime/file_handle.hpp"
-#include "openvino/runtime/remote_tensor.hpp"
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/intel_openvino/compiler/global_graph.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 #include "tflite/converter/allocation.h"
 
 // Temp-file staging is platform-split. POSIX uses mkstemp, which creates the
@@ -305,69 +301,13 @@ bool ReadAtOffset(int fd, uint64_t offset, void* buf, size_t size) {
 }  // namespace
 
 litert::Expected<std::vector<BoundWeight>> GpuSharedBank::Bind(
-    ov::Core& core, const OpenVinoGlobalGraph& global_graph,
-    const ov::CompiledModel& compiled_model,
+    const OpenVinoGlobalGraph& global_graph,
     const std::map<std::string, uint32_t>& const_map) {
-  ov::RemoteContext ctx = core.get_default_context("GPU");
-
-  // Hold the lock across the whole body: the first partition allocates+fills
-  // the pool, later partitions read base_/offset_. Serializes concurrent
-  // partitions driving the same model (this bank is owned per device context /
-  // per model).
-  absl::MutexLock lock(gpu_bank_mutex_);
-  if (!bank_ready_) {
-    size_t total = 0;
-    for (const auto& entry : global_graph.buffers) total += entry.bytes.size();
-    // Allocate the pool as one usm-host buffer of bytes; per-weight views
-    // reinterpret slices as the weight's element type below.
-    gpu_usm_ =
-        ctx.create_tensor(ov::element::u8, ov::Shape{total},
-                          {{ov::intel_gpu::shared_mem_type.name(),
-                            ov::intel_gpu::SharedMemType::USM_HOST_BUFFER}});
-    base_ =
-        gpu_usm_.get_params().at(ov::intel_gpu::mem_handle.name()).as<void*>();
-    auto* base = static_cast<uint8_t*>(base_);
-    size_t off = 0;
-    // TODO(PR #8745 #7): recheck USM view alignment.
-    for (const auto& entry : global_graph.buffers) {  // ascending buffer_id
-      std::memcpy(base + off, entry.bytes.data(), entry.bytes.size());
-      weight_offset_[entry.id] = off;
-      off += entry.bytes.size();
-    }
-    bank_ready_ = true;
-    LITERT_LOG(LITERT_INFO,
-               "GlobalGraph: allocated shared usm-host bank (%zu bytes)",
-               total);
-  }
-
-  auto* base = static_cast<uint8_t*>(base_);
-  std::vector<BoundWeight> bound;
-  const auto& inputs = compiled_model.inputs();
-  for (size_t p = 0; p < inputs.size(); ++p) {
-    // Match by the input's friendly_name (set at compile when the weight was
-    // promoted to a Parameter), not by port index -- import_model may reorder
-    // inputs, so positional keying is unsafe.
-    const auto it = const_map.find(inputs[p].get_node()->get_friendly_name());
-    if (it == const_map.end()) {
-      continue;  // real activation input, not a shared weight
-    }
-    const auto off_it = weight_offset_.find(it->second);
-    if (off_it == weight_offset_.end()) {
-      return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                           "GlobalGraph: const_map buffer_id not in pool");
-    }
-    // Wrap the slice of the shared usm-host buffer as a remote tensor view of
-    // the weight's own element type (zero-copy: same USM pointer, no reorder).
-    ov::RemoteTensor view =
-        ctx.create_tensor(inputs[p].get_element_type(), inputs[p].get_shape(),
-                          {{ov::intel_gpu::shared_mem_type.name(),
-                            ov::intel_gpu::SharedMemType::USM_USER_BUFFER},
-                           {ov::intel_gpu::mem_handle.name(),
-                            static_cast<ov::intel_gpu::gpu_handle_param>(
-                                base + off_it->second)}});
-    bound.push_back(BoundWeight{p, std::move(view)});
-  }
-  return bound;
+  (void)global_graph;
+  (void)const_map;
+  return litert::Error(kLiteRtStatusErrorUnsupported,
+                       "GlobalGraph: the GPU shared weight pool is not "
+                       "available through the OpenVINO C API");
 }
 
 NpuSharedBank::~NpuSharedBank() {
@@ -396,18 +336,20 @@ NpuSharedBank::~NpuSharedBank() {
 #endif
 }
 
-ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) {
+ov_file_handle_provider_t NpuSharedBank::MakeHandleProvider(
+    const PoolSource& src) {
+  const ov_file_handle_provider_t none = {nullptr, nullptr};
 #ifdef LITERT_WINDOWS_OS
   // src.fd is a CRT descriptor of the module that loaded the model, not of
   // this DLL (see CopyPoolChunked): _get_osfhandle() on it would either
   // fail-fast the process or return an unrelated handle. No way to obtain the
   // OS handle NPUW needs, so the caller stages the pool instead.
   (void)src;
-  return nullptr;
+  return none;
 #else
   absl::MutexLock lock(npu_bank_mutex_);
   if (handle_resolved_) {
-    if (model_fd_ < 0) return nullptr;
+    if (model_fd_ < 0) return none;
     return MakeProviderLocked();
   }
   handle_resolved_ = true;
@@ -415,14 +357,14 @@ ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) 
   // A deployment that pins a pre-staged bank wants that file, not the model.
   if (const char* override_path = std::getenv("LITERT_OV_WEIGHTS_PATH");
       override_path != nullptr && override_path[0] != '\0') {
-    return nullptr;
+    return none;
   }
   if (src.fd < 0 || src.data == nullptr || src.size == 0) {
     LITERT_LOG(LITERT_INFO,
                "NPU weight sharing: model is not file-backed (fd=%d); falling "
                "back to staging the pool on disk",
                src.fd);
-    return nullptr;
+    return none;
   }
 
   const int fd = OpenIndependently(src.fd);
@@ -431,7 +373,7 @@ ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) 
                "NPU weight sharing: cannot reopen model fd %d (%s); falling "
                "back to staging the pool on disk",
                src.fd, std::strerror(errno));
-    return nullptr;
+    return none;
   }
 
   // Same cheap guard as staging: a wrong alloc_base_file_offset would shift
@@ -447,7 +389,7 @@ ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) 
                "to staging the pool on disk",
                src.fd, static_cast<unsigned long long>(src.file_offset));
     ::close(fd);
-    return nullptr;
+    return none;
   }
 
   model_fd_ = fd;
@@ -461,28 +403,39 @@ ov::FileHandleProvider NpuSharedBank::MakeHandleProvider(const PoolSource& src) 
 #endif  // LITERT_WINDOWS_OS
 }
 
-ov::FileHandleProvider NpuSharedBank::MakeProviderLocked() {
+ov_file_handle_provider_t NpuSharedBank::MakeProviderLocked() {
 #ifdef LITERT_WINDOWS_OS
+  return {nullptr, nullptr};
+#else
+  // The bank owns model_fd_ and outlives every model imported from this device
+  // context. NPUW calls the provider lazily, once per weight, from its own
+  // threads, so what it reads is a separate object that never changes.
+  if (!pool_handle_) {
+    pool_handle_ = std::make_unique<PoolHandle>(
+        PoolHandle{model_fd_, pool_file_offset_});
+  }
+  return {&NpuSharedBank::OpenPoolHandle, pool_handle_.get()};
+#endif  // LITERT_WINDOWS_OS
+}
+
+ov_file_handle_t NpuSharedBank::OpenPoolHandle(void* user_data) {
+#ifdef LITERT_WINDOWS_OS
+  (void)user_data;
   return nullptr;
 #else
-  // Captured by value: the bank owns model_fd_ and outlives every model
-  // imported from this device context, and a plain int keeps the lambda free
-  // of any lock of ours -- NPUW calls it lazily, once per weight, from its own
-  // threads.
-  return [fd = model_fd_, offset = pool_file_offset_]() -> ov::FileHandle {
-    // NPUW takes ownership of what we return (ov::MappedMemory closes it), so
-    // hand out a fresh descriptor every time and never model_fd_ itself.
-    const int handle = OpenIndependently(fd);
-    if (handle < 0) return -1;
-    // The seek position IS the message: NPUW maps from here to EOF, making
-    // the pool start the mapping base so the blob's pool-relative weight
-    // offsets resolve unchanged.
-    if (::lseek(handle, static_cast<off_t>(offset), SEEK_SET) < 0) {
-      ::close(handle);
-      return -1;
-    }
-    return handle;
-  };
+  const auto* pool = static_cast<const PoolHandle*>(user_data);
+  // NPUW takes ownership of what we return and closes it, so
+  // hand out a fresh descriptor every time and never model_fd_ itself.
+  const int handle = OpenIndependently(pool->fd);
+  if (handle < 0) return -1;
+  // The seek position IS the message: NPUW maps from here to EOF, making
+  // the pool start the mapping base so the blob's pool-relative weight
+  // offsets resolve unchanged.
+  if (::lseek(handle, static_cast<off_t>(pool->offset), SEEK_SET) < 0) {
+    ::close(handle);
+    return -1;
+  }
+  return handle;
 #endif  // LITERT_WINDOWS_OS
 }
 

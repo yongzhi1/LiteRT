@@ -25,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include "openvino/runtime/tensor.hpp"
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
@@ -33,9 +32,6 @@
 #include <sys/mman.h>
 #endif
 
-#include "openvino/runtime/core.hpp"
-#include "openvino/runtime/intel_npu/level_zero/level_zero.hpp"  // NOLINT
-#include "openvino/runtime/remote_context.hpp"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_tensor_buffer.h"  // NOLINT
 #include "litert/cc/litert_expected.h"
@@ -43,6 +39,7 @@
 #include "litert/cc/options/litert_intel_openvino_options.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/intel_openvino/dispatch/openvino_shared_core.h"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 #include "litert/vendors/intel_openvino/dispatch/weight_bank_runtime.h"
 
 class LiteRtDispatchInvocationContextT;
@@ -62,7 +59,7 @@ class LiteRtDispatchDeviceContextT {
   litert::Expected<void> UnregisterTensorBuffer(
       LiteRtTensorBufferHandle tensor_buffer_handle);
 
-  litert::Expected<ov::Tensor> getOVTensor(
+  litert::Expected<litert::openvino::OvTensorPtr> getOVTensor(
       const LiteRtTensorBufferHandle& handle) const {
     absl::MutexLock lock(&tensor_handle_mutex_);
     auto it = tensor_handle_map_.find(handle);
@@ -74,8 +71,8 @@ class LiteRtDispatchDeviceContextT {
     }
   }
 
-  // Return the core shared_pointer.
-  std::shared_ptr<ov::Core> getCore() const {
+  // The shared core, or null if OpenVINO failed to create one.
+  litert::openvino::OvCorePtr getCore() const {
     return OpenVINOSharedCore::GetInstance()->getCore();
   }
 
@@ -157,7 +154,7 @@ class LiteRtDispatchDeviceContextT {
   };
 
   struct RegisteredTensor {
-    ov::Tensor tensor;
+    litert::openvino::OvTensorPtr tensor;
     CleanupAction cleanup;
   };
 

@@ -14,16 +14,18 @@
 
 #include "litert/vendors/intel_openvino//dispatch/openvino_shared_core.h"
 
-#include <exception>
-#include <memory>
 #include <mutex>  // NOLINT
 #include <string>
 #include <vector>
 
-#include "openvino/runtime/core.hpp"
+#include "litert/vendors/intel_openvino/dispatch/ov_c.h"
 
-OpenVINOSharedCore::OpenVINOSharedCore()
-    : core_(std::make_shared<ov::Core>()) {}
+OpenVINOSharedCore::OpenVINOSharedCore() {
+  ov_core_t* core = nullptr;
+  if (ov_core_create(&core) == OK) {
+    core_ = litert::openvino::AdoptOvCore(core);
+  }
+}
 
 // static
 OpenVINOSharedCore* OpenVINOSharedCore::GetInstance() {
@@ -33,11 +35,12 @@ OpenVINOSharedCore* OpenVINOSharedCore::GetInstance() {
 
 const std::vector<std::string>& OpenVINOSharedCore::GetAvailableDevices() {
   std::call_once(available_devices_once_, [this]() {
-    try {
-      available_devices_ = core_->get_available_devices();
-    } catch (const std::exception&) {
-      available_devices_.clear();
+    ov_available_devices_t devices = {nullptr, 0};
+    if (!core_ || ov_core_get_available_devices(core_.get(), &devices) != OK) {
+      return;
     }
+    available_devices_.assign(devices.devices, devices.devices + devices.size);
+    ov_available_devices_free(&devices);
   });
   return available_devices_;
 }
